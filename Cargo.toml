@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+    "shared",
+    "lab1-hashlog",
+    "lab2-sstable",
+    "lab3-lsm",
+    "lab4-btree",
+    "lab5-column",
+]

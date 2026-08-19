@@ -1,0 +1,9 @@
+# Rust build artifacts
+/target
+**/target
+
+# Local database files produced by the labs
+/data
+*.db
+*.log
+*.compacting
