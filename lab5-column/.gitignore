@@ -1,1 +1,6 @@
 /target
+/data
+*.db
+*.log
+*.col
+SCHEMA
