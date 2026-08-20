@@ -1,1 +1,6 @@
 /target
+/data
+*.db
+*.log
+tree.db
+tree.rebuild
