@@ -1,15 +1,21 @@
 # Architectural decisions
 
 Every non-obvious choice in this repository, why it was made, what it costs, and
-what was rejected to make it. Written for lab 3 (`lab3-lsm`), which is where the
-design finally has enough moving parts to need a document, but the lineage from
-labs 1 and 2 is part of the argument throughout.
+what was rejected to make it.
+
+- **§0–§9** — lab 3 (`lab3-lsm`), the LSM tree, where the design first has enough
+  moving parts to need a document. The lineage from labs 1 and 2 runs through it.
+- **§10–§14** — lab 4 (`lab4-btree`), the B-tree: update in place, and the point
+  at which the concurrency story inverts.
+- **§15–§19** — lab 5 (`lab5-column`), the column store: the only engine here
+  that is not answering "give me the row with this key".
+- **§20** — all five side by side.
 
 The reference for the *shape* of these engines is Kleppmann, **Designing
 Data-Intensive Applications**, Chapter 3 ("Storage and Retrieval") — hash indexes
 and Bitcask, SSTables and LSM-trees, memtables, compaction strategies, Bloom
-filters, and the write-ahead log. Where a decision follows DDIA it says so; where
-it departs, it says why.
+filters, B-trees and their write-ahead log, and column-oriented storage. Where a
+decision follows DDIA it says so; where it departs, it says why.
 
 ---
 
@@ -20,11 +26,16 @@ it departs, it says why.
 | 1 `hashlog` | Bitcask: append-only log, **every** key in a RAM hash index | key set must fit in RAM; one seek per read; compaction rewrites the world |
 | 2 `sstable` | memtable + sorted immutable segments + sparse index + WAL | absent-key reads scan every segment; compaction materialises the merged view in RAM; opening a segment rescans it; no checksums |
 | 3 `lsm` | levels, Bloom filters, streaming k-way merge, persisted index, manifest, CRCs | compaction is synchronous and holds the write lock; no block cache; no snapshots |
+| 4 `btree` | fixed-size pages, updated in place; buffer pool; a WAL of whole page images | reads serialise on the buffer pool; deletes never rebalance; pages carry no checksum |
+| 5 `column` | typed columns, per-column encodings, zone maps, materialized aggregates | a point lookup decodes a whole column block; merges are full rewrites |
 
 Lab 2's README named three of its own limits and said the third — "a real LSM
 streams a k-way merge across segment iterators… that is lab 3's problem" —
 explicitly. Lab 3 pays all three: [§1.5](#15-streaming-k-way-merge),
 [§1.3](#13-bloom-filters-per-table), [§2.4](#24-crc-32-per-record).
+
+Labs 1–4 all answer the same question and differ only in how. Lab 5 changes the
+question, and every decision in §15–§19 follows from that.
 
 ---
 
@@ -629,21 +640,746 @@ If any of these breaks, the store is wrong rather than slow. Most are checked by
 
 ---
 
-## 9. Where this leaves lab 4
+## 9. What lab 3 predicted about lab 4, and what happened
 
-Lab 4 (`lab4-btree`) is the other side of DDIA's central storage argument:
-log-structured versus update-in-place. The debts it inherits, and the contrasts
-worth drawing:
+This section was written before lab 4 existed. It is kept as it was, with the
+outcome noted, because a prediction is only worth anything if you check it.
 
 - **Write amplification** here is "rewrite a record once per level"; a B-tree's is
   "rewrite a whole page per write, plus the WAL". Different constants, same
   triangle.
+  *Measured: **493x** for lab 4 at 4 KiB pages and 31-byte records — a whole page
+  image into the log and a whole page into the tree, per write.*
 - **Read amplification** here is `O(levels)` lookups plus a filter check; a
   B-tree's is one traversal, which is why it wins on point reads and loses on
   writes.
+  *Measured: lab 4 does **1.0 disk reads per lookup** with 128 KiB of buffer pool
+  and 0.0 with 8 MiB, against lab 3's 0.03 tables read per absent-key lookup. Both
+  are cheap; they are cheap for entirely different reasons.*
 - **The lock story inverts.** An LSM's shared structure changes rarely (only at
   flush and compaction), so one coarse `RwLock` is defensible. A B-tree mutates
   pages on the write path, so it needs latch coupling — fine-grained, per-page,
   ordered — and "one lock around everything" stops being a serious answer.
+  *Confirmed, and worse than predicted. It is not the write path that forces it:
+  a B-tree **read** mutates the buffer pool, so reads cannot run in parallel
+  either. See [§11](#11-the-lock-story-inverts-and-reads-are-why).*
 - **Space amplification** here is tombstones and shadowed records; a B-tree's is
   fragmentation and half-empty pages.
+  *Confirmed: after deleting 90% of the keys, lab 4 holds the same number of
+  pages at under 30% fill. `rebuild` is the answer, and it is a full rewrite.*
+
+---
+---
+
+# Lab 4 — the B-tree
+
+## 10. Pages, and everything that follows from them
+
+### 10.1 A file of fixed-size pages, rewritten whole
+
+**Decision.** The data file is an array of `page_size` pages (4 KiB by default).
+A node is read, decoded, changed, encoded and written back **whole**.
+
+**Why.** This is the fork in the road DDIA draws in Chapter 3, and taking the
+other branch is the entire point of the lab. Labs 1–3 never overwrote a byte, so
+they needed compaction to reclaim space and a merge to answer a read. This one
+overwrites the page, so a read is one traversal and there is nothing to compact.
+
+4 KiB because that is the page size of the machines these engines run on: it is
+the smallest unit the operating system will move anyway, so anything smaller pays
+for a whole page and uses part of it.
+
+**Costs, all of them measured in `examples/pagecost.rs`:** ~493x write
+amplification, half-empty pages under monotonic keys, and the torn-page problem
+([§13](#13-durability-page-images-torn-pages-and-two-gaps)).
+
+**Fixed at creation.** Every offset in the file is a multiple of the page size,
+so reopening at a different one would read halfway into pages. The size is
+written into the meta page and a mismatch is an error, not a conversion — the
+same position SQLite takes.
+
+### 10.2 One header for both node types
+
+Leaf and internal nodes share a 16-byte header, and the 8-byte slot at `8..16`
+means the next leaf for a leaf and the leftmost child for an internal node. So a
+page can be identified and bounds-checked before anything decides what it is,
+which is what keeps the decoder's error paths uniform.
+
+### 10.3 Split by bytes, and the copy/move asymmetry
+
+**Split by bytes, not by entry count.** Halving by count leaves one side over the
+page limit whenever entries are unevenly sized — which is the normal case, since
+keys and values are arbitrary bytes.
+
+**A leaf copies its separator up; an internal node moves it.** A leaf still holds
+the key it hands the parent (the parent needs it to route). An internal node's
+middle key stops being a separator at that level and becomes one a level higher.
+Copy where you should move and every boundary key becomes unreachable — the tree
+stays structurally valid and quietly loses one key per split.
+`tests/page.rs`-style unit tests in `src/page.rs` assert both rules directly, and
+`tests/structure.rs` has a 3000-key test whose only job is to catch the leaf case.
+
+### 10.4 An entry must fit in **half** a page
+
+Not a whole page. A split divides a node's bytes in two, so an entry larger than
+half a page could produce a "half" that still does not fit, and the split would
+have to recurse forever. At 4 KiB that caps a key plus value at about 2 KiB, and
+the store refuses anything larger with a named limit in the error.
+
+**Rejected: overflow pages** (what every real engine does — spill the tail of a
+large value into a chain of pages and store a pointer). It is the right answer
+and it is a self-contained feature; refusing loudly is the honest placeholder.
+
+### 10.5 Deletes never rebalance
+
+**Decision.** A delete removes the entry from its leaf and stops. Pages are never
+merged, never freed, and there is no free list.
+
+**Why.** Deletion is where a concurrent B-tree's hardest bugs live: merging two
+nodes changes their parent, can cascade to the root, and is exactly the operation
+a concurrent reader must never observe halfway. Skipping it makes deletion a
+purely local, single-page change — which is also why `delete` here costs no read
+amplification at all.
+
+**This is a real position, not an oversight.** Postgres does not merge index
+pages either; it reclaims only entirely empty ones, and offers `REINDEX` for the
+rest. Deleting 90% of the keys leaves the same page count at under 30% fill, and
+`tests/structure.rs` asserts precisely that, so the cost is visible rather than
+implied.
+
+**The answer is `rebuild`** ([§10.6](#106-rebuild-is-a-bulk-load-not-a-compaction)).
+
+### 10.6 `rebuild` is a bulk load, not a compaction
+
+Stream every live key out of the leaf chain, fill fresh pages to `fill_factor`,
+build each level above from the pages the level below produced, fsync, and
+`rename` over the old file. Atomic in exactly the way lab 3's manifest was: a
+crash leaves either the old tree or the new one.
+
+Nothing splits during a bulk load, because the input arrives sorted. That is why
+loading an index is a separate code path in every real database, and why it is so
+much cheaper than the inserts that built the tree in the first place.
+
+**Worth noticing:** lab 3 *had* to compact — without it, reads got slower
+forever. A B-tree never needs this to stay correct, or even fast for point reads.
+It needs it to get space back.
+
+---
+
+## 11. The lock story inverts, and *reads* are why
+
+Lab 3's [§4.1](#41-there-is-exactly-one-lock-and-it-is-not-in-the-engine) argued
+that the engine should contain no lock at all, because `&`/`&mut` already is a
+reader-writer lock checked at compile time. That argument does not survive
+contact with a B-tree, and the reason is not the one [§9](#9-what-lab-3-predicted-about-lab-4-and-what-happened)
+predicted.
+
+### 11.1 A read mutates the cache it reads
+
+A lookup walks root → internal → … → leaf, and the root is on the path of *every*
+read. Fetching it from disk each time is absurd, so it lives in a buffer pool —
+and a cache **mutates when you read it**: it records the hit, promotes the entry,
+and on a miss it loads a page and evicts another.
+
+So `Pool::node` takes `&mut self` *on the read path*, and `BTree` holds
+`Mutex<Pool>`. `get` still takes `&self` — the trait requires it and the server
+still wants it — but underneath, readers take turns.
+
+**Lab 3's reads genuinely ran in parallel. Lab 4's do not.**
+`tests/concurrency.rs` says so in its module comment rather than implying
+otherwise: it proves the answers are *correct* under concurrency and states
+plainly that it cannot prove they are parallel.
+
+### 11.2 The `RwLock` still earns its place
+
+It keeps readers out while a writer is splitting pages, and it lets `/sync` ride
+the read side. What it no longer buys is read scaling. Keeping it is right;
+claiming it makes reads concurrent would not be.
+
+### 11.3 What latch coupling would take
+
+The real answer is not a different lock at the top, it is **per-page latches**
+acquired hand over hand down the tree ("crabbing"): latch the child, then release
+the parent. Doing that here needs, at minimum:
+
+1. **A latch per frame**, not one for the pool — so two descents in different
+   subtrees never meet.
+2. **Pin counts**, so eviction cannot take a page some descent is standing on.
+   Today that is handled by exempting the page just touched, which only works
+   because one thread is inside the pool at a time.
+3. **A latch ordering**, always parent → child, or two descents deadlock. Writers
+   additionally need the "safe node" rule: a node that cannot split (or merge)
+   under this operation lets every ancestor's latch go early.
+4. **Or the B-link trick** (Lehman & Yao): give every node a right-link to its
+   sibling, so a reader that arrives at a node *after* it split can follow the
+   link sideways instead of holding the parent to find out. This is what makes
+   real B-trees read-concurrent without latching ancestors at all, and it changes
+   the page format, the split protocol and the search loop together.
+
+That is a lab of its own, and it is the honest reason this one has a mutex.
+
+### 11.4 Two eviction rules, both load-bearing
+
+- **Dirty pages are never evicted.** A dirty page's only copy of the change is in
+  RAM until the transaction commits; evicting it would discard an acknowledged
+  write. The pool may therefore exceed its nominal capacity — bounded by what one
+  operation dirties, which is the tree height plus a split's pages.
+- **The page just touched is never evicted**, so a descent cannot lose the node it
+  is standing on, however small the pool.
+
+### 11.5 A bug worth recording: eviction on *install*
+
+The first version evicted only on a cache **miss**. A run of splits allocates
+pages without ever missing, so the pool grew without bound — a store with a
+capacity of 8 was found holding 1457 pages, with zero evictions, reporting a 100%
+hit rate. The cache had silently become "every page ever touched", which is the
+one thing a buffer pool exists to prevent.
+
+The fix is one line (evict after installing too), but the lesson is the reachable
+one: **a cache with a capacity is only a cache if every path that adds to it also
+enforces the capacity.**
+
+### 11.6 Counters live inside the pool, and need no atomics
+
+Lab 3 needed `AtomicU64` because its read path held no lock at all
+([§4.3](#43-metrics-are-atomics-interior-mutability-deliberately-scoped)). Here
+every read already holds the pool's mutex, so the counters ride a lock that was
+being paid for anyway. `PoolStats::lookups` is incremented by `BTree::get`
+through the guard, and `Metrics::reads` is filled from it.
+
+Adding atomics on top would be paying twice for the same guarantee. The rule that
+generalises: **put the counter behind the synchronisation the operation already
+needs — not behind a second one.**
+
+### 11.7 Poisoning, again
+
+Both the server's guards and `BTree::pool` use
+`unwrap_or_else(|poisoned| poisoned.into_inner())`. Safe *here* because pages
+reach the file only at commit, after the whole change is in the log: a panic
+leaves an orphaned dirty page in RAM, which is discarded with the pool, or an
+un-checkpointed log, which replay handles.
+
+---
+
+## 12. Ownership caveats (lab 4)
+
+### 12.1 Disjoint field borrows, and the helper that cannot exist
+
+`set` needs three things at once: the pool, the meta page, and the metrics.
+
+```rust
+let pool = self.pool.get_mut().unwrap_or_else(|p| p.into_inner());
+let meta = &mut self.meta;
+let metrics = &mut self.metrics;
+insert(pool, meta, metrics, page_size, root, key, value)?;
+```
+
+Three mutable borrows of three **different fields** — which the compiler allows.
+A tidy-looking `fn pool_mut(&mut self) -> &mut Pool` would borrow *all* of
+`self`, and none of the rest would compile. This is the most common way a Rust
+refactor that "only extracts a helper" breaks a working function, and it is worth
+recognising before it happens rather than after.
+
+### 12.2 `Mutex::get_mut` on the write path
+
+The same pool is reached two ways depending on what the caller holds:
+
+- `&self` (reads) → `self.pool.lock()`, a real lock.
+- `&mut self` (writes) → `self.pool.get_mut()`, **no locking at all**, because
+  `&mut self` already proves no one else can be looking.
+
+The type system is not decorating the synchronisation here; it is deciding it.
+
+### 12.3 Tree algorithms are free functions, not methods
+
+`insert` takes `pool: &mut Pool, meta: &mut Meta, …` rather than `&mut self`.
+Recursion through `&mut self` while a pool guard is alive does not compile, and a
+method could not borrow the three fields separately anyway ([§12.1](#121-disjoint-field-borrows-and-the-helper-that-cannot-exist)).
+
+### 12.4 Ending a borrow before recursing
+
+Every descent extracts what it needs and lets the borrow die before the next
+call:
+
+```rust
+let child = match pool.node(page)? {          // borrow starts
+    Node::Leaf(_) => None,
+    Node::Internal(internal) => Some(internal.child_for(key)),
+};                                            // borrow ends
+let split = insert(pool, …, child, …)?;       // pool is free again
+```
+
+Written the obvious way — hold the node, recurse, then use the node — it does not
+compile, and the fix is not a clone but a smaller borrow.
+
+### 12.5 Where a clone *was* the answer
+
+`check_subtree` does `pool.node(page)?.clone()`. The invariant checker recurses
+into children while needing the parent's key list, and the borrow cannot be
+narrowed the way a descent's can. Cloning a node per level is real cost, paid
+only by an operator tool that already walks every page.
+
+### 12.6 Nodes are parsed, not viewed
+
+`Node::decode` produces `Vec<(Vec<u8>, Vec<u8>)>` — owned keys and values, one
+allocation each. Real engines use **slotted pages**: the page stays a byte
+buffer, a slot array holds offsets, and a binary search compares bytes in place
+with no allocation at all.
+
+Parsing is clearer, and it is why the code reads like a tree rather than like
+pointer arithmetic. It costs an allocation per entry per fetch, and it makes the
+in-memory footprint of a page **larger** than the page —
+[§14](#14-memory-segmentation-lab-4) says by how much.
+
+### 12.7 `sync` takes `&self` because `File::set_len` does
+
+A checkpoint fsyncs the data file and truncates the log. Both `sync_all` and
+`set_len` take `&File`, so nothing Rust owns is mutated, so `sync` keeps the
+`&self` signature the whole series has used and rides the read side of the
+server's lock. The durability operation is not a mutation — the type system
+happens to agree.
+
+---
+
+## 13. Durability: page images, torn pages, and two gaps
+
+### 13.1 The log holds whole pages
+
+A page write is **not atomic**. 4 KiB spans several sectors; a crash can persist
+some and not others, leaving a page half old and half new — in the *middle* of
+the file, holding rows written long ago. Nothing in the page says which half is
+which, and no record-level log can repair it, because the damage is not to the
+record being written but to the ones that shared the page.
+
+So before a page is written in place, the whole page as it should end up is
+appended to the log. Recovery replays those images and a torn page is overwritten
+by a complete one. Postgres calls this full-page writes; it is most of why its
+WAL is so much bigger than the rows it protects.
+
+`tests/durability.rs` tears a page with a positional write and checks the log
+puts it back.
+
+### 13.2 The commit record makes a multi-page change atomic
+
+A split touches three pages plus the meta page. Replaying two of the four leaves
+a tree no invariant holds for. So images are buffered during replay and applied
+**only** on reaching a commit record; a transaction with no commit record applies
+nothing at all.
+
+### 13.3 Ordering, and one order that surprises
+
+```
+1. append every dirty page image to the log
+2. commit record  (fsync here under WalSync::EveryCommit)
+3. write the pages into the data file, in place
+```
+
+and at checkpoint:
+
+```
+1. fsync the data file
+2. only then truncate the log
+```
+
+The surprising one is at **open**: replay the log *before* reading the meta page.
+Reading it first would take the pre-crash root and then have the log overwrite
+the tree underneath it — a correct tree with a stale pointer into it.
+
+### 13.4 Gap: pages carry no checksum
+
+The log is checksummed per record; the pages are not. A page that rots on disk
+*after* its log record has been discarded by a checkpoint will be decoded as
+whatever the bytes say. `tests/durability.rs` covers the honest version of this:
+tearing a page after a checkpoint must be an *error*, not a confident wrong
+answer — but that only holds because a garbage page usually fails to decode, not
+because anything verified it.
+
+A per-page checksum costs 4 bytes and one pass, and is the obvious next step.
+Postgres has exactly this, off by default for the same "it costs something"
+reason, which is not a great reason.
+
+### 13.5 Gap: the entry size limit, again
+
+[§10.4](#104-an-entry-must-fit-in-half-a-page). It is a durability-adjacent
+limit because the alternative — overflow pages — brings its own crash-safety
+questions (a chain of pages must be committed together, which is exactly what the
+commit record already does).
+
+---
+
+## 14. Memory segmentation (lab 4)
+
+The buffer pool is the entire budget. That is the cleanest thing about a B-tree's
+memory profile and the reason DBAs tune one number.
+
+| segment | bounded by | default | notes |
+| --- | --- | --- | --- |
+| **buffer pool** | `page_size × pool_pages` | 1 MiB (256 × 4 KiB) | the whole budget |
+| **dirty overflow** | pages one operation dirties | ~`height + 3` pages | dirty pages cannot be evicted ([§11.4](#114-two-eviction-rules-both-load-bearing)) |
+| **meta page** | one struct | ~40 bytes | root, height, page count, live keys |
+| **write-ahead log** | nothing in RAM | 0 | images go straight to the file |
+| **bulk loader** (`rebuild` only) | one entry per page, per level | ~`pages/fanout` | the separators of the level being built |
+| **read buffer** | one page per fetch | `page_size` | freed at the end of the call |
+
+### 14.1 The reported number understates the real one
+
+`Pool::heap_bytes` reports `frames × page_size`, which is what the pages would
+occupy **on disk**. In RAM they are parsed `Node`s: a leaf is a
+`Vec<(Vec<u8>, Vec<u8>)>`, so every key and every value is its own allocation
+with its own header. For small entries the in-memory node can be several times
+the page it came from.
+
+This is the direct cost of [§12.6](#126-nodes-are-parsed-not-viewed), it is
+stated here rather than hidden, and it is what slotted pages fix.
+
+### 14.2 What grows with what
+
+- **The pool** does not grow with the data at all — that is the point. A 10 GB
+  tree and a 10 MB tree can both run in 1 MiB of pool; they differ in hit rate,
+  and the cliff-plateau-cliff shape of that curve is measured in
+  `examples/pagecost.rs`.
+- **Nothing else grows with the data either**, except the file. There is no index
+  in RAM, no filter, no per-table structure — the tree *is* the index, and it
+  lives on disk. That is the sharpest contrast with lab 3, which pins ~4.25 MB of
+  sparse index and Bloom filters per million keys.
+- **`rebuild`** is the one operation whose memory scales with the store, and only
+  by one entry per page per level.
+
+---
+---
+
+# Lab 5 — the column store
+
+## 15. A schema, and why this lab needs one
+
+### 15.1 The engine has to know what it is storing
+
+Labs 1–4 store opaque bytes and never look inside. That is the right interface
+for a key/value store, and it is exactly what a column store cannot have: to
+store a column of integers *as* a column of integers — one contiguous run of
+8-byte values, run-length encoded where they repeat — the engine has to know they
+are integers.
+
+So lab 5 has a schema, declared at creation and written to disk. This is the
+first real departure from the rest of the series, and every other decision here
+depends on it.
+
+### 15.2 Two types is enough
+
+`Int` (fixed width: a column is an array, and min/max/sum are precomputable) and
+`Text` (variable width: needs lengths, and the interesting compression is
+dictionary encoding). Floats, dates and decimals are more of the same shape.
+
+### 15.3 Nulls are a bitmap, not a sentinel
+
+One validity bitmap per column block. A sentinel steals a value from the domain
+(*which* integer means "no integer"?) and, worse, cannot be skipped — a bitmap
+lets a scan test 64 rows for null with one word. Arrow and Parquet both do it
+this way.
+
+Nulls satisfy no comparison, which is SQL's rule and, more usefully, the only
+rule under which `x < 5` and `x >= 5` are not both true for a row with no `x`.
+`tests/queries.rs` checks every operator against a null row.
+
+### 15.4 The schema file is text
+
+`SCHEMA` holds `city:text,temp:int`. A person may have to read it at three in the
+morning, and a person cannot read a binary manifest. It is a handful of bytes
+written once; the argument for packing it does not survive the argument for
+`cat`.
+
+**Opening with a different schema is an error.** Column blocks do not say what
+they hold — the schema does. Two schemas over one set of blocks is not a
+recoverable state; it is integers decoded as text, confidently.
+
+---
+
+## 16. Layout: row groups, columns, and a directory
+
+### 16.1 The segment
+
+```
+| key block            |  every key, sorted, plain: this defines row order
+| deleted bitmap       |  one bit per row
+| column 0 block       |  encoded independently
+| ...                  |
+| directory            |  per column: where, how encoded, and what is known
+| footer (76 bytes)    |
+```
+
+### 16.2 The directory is where the skipping lives
+
+Loaded once when the segment opens, and it holds everything needed to *avoid*
+reading a column:
+
+- **zone map** (min/max) — `temp > 40` dismisses a segment whose max is 21;
+- **dictionary**, for low-cardinality columns — exact rejection for equality
+  ([§17.2](#172-a-dictionary-is-an-exact-index-a-bloom-filter-is-not));
+- **materialized aggregate** (count, sum, min, max) — DDIA's data cube at
+  row-group granularity, computed while the writer had the column in its hands.
+
+### 16.3 Keys get lab 2's sparse index
+
+A plain sorted key block plus one index entry every 32 rows, in the directory.
+A point lookup binary-searches the sparse index and scans a bounded window; it
+does not decode the key column. The ends of that index double as a zone map for
+keys, which is what lets a lookup skip most segments outright.
+
+The same trick as labs 2 and 3, applied to one column. Nothing about being a
+column store made it unnecessary.
+
+### 16.4 The materialized-aggregate fast path, and its asterisk
+
+`aggregate(col, None)` uses a segment's precomputed sum **only if every row of
+that segment is still live** — nothing deleted, nothing shadowed by a newer
+segment. That check is cheap because the plan already knows: it is a count
+comparison per segment.
+
+The asterisk is honest and measured: establishing "nothing is shadowed" is a
+question about *keys*, so the key columns are read even when no data column is.
+`examples/columncost.rs` prints both numbers side by side (0 B of columns,
+1.2 MiB of keys) rather than claiming the query read nothing. A store that never
+overwrote anything — which most analytic stores are — would not need even that.
+
+### 16.5 Shadowing must be resolved before filtering
+
+The subtle one, and the reason `scan` has the shape it has.
+
+If row `k` is in segment 5 (newest) with `temp = 10` and in segment 2 with
+`temp = 99`, then `where temp > 50` must match **nothing**: the newest version
+loses the filter. Skip segment 5 early because its zone map dislikes the
+predicate, and segment 2's superseded copy sails through and gets returned.
+
+So the order is fixed: **plan first from key columns, then filter.** Zone-map and
+dictionary skipping still apply — but to segments *after* the plan has decided
+which rows they still own, which is where the saving actually is (the data
+columns) rather than where the correctness is (the keys).
+
+---
+
+## 17. Encodings
+
+### 17.1 Encode three ways, keep the smallest
+
+Plain, run-length and dictionary, per column per row group, chosen by measuring.
+
+**Why not a heuristic.** Cardinality ratios and run-length estimates are wrong
+exactly on the cases they did not anticipate. Encoding three times costs
+milliseconds per row group, once, against a file read many times. Measuring beats
+guessing whenever you can afford to measure — and here you can.
+
+Two bail-outs keep it cheap: run-length gives up if every row is its own run, and
+the dictionary gives up once distinct values pass a quarter of the rows (which
+also bounds its `O(n × distinct)` construction).
+
+### 17.2 A dictionary is an exact index; a Bloom filter is not
+
+If `cairo` is not in this segment's dictionary, no row here has `cairo` —
+certainly, with no false positives, from a few hundred bytes already in memory.
+Lab 3's Bloom filter answered the same shape of question probabilistically and
+had to be careful about it.
+
+`tests/queries.rs` isolates the difference deliberately: it queries a value that
+sorts *inside* the zone map's `[berlin, lagos]` range, so the zone map cannot
+reject it and only the dictionary can. (The first version of that test passed for
+the wrong reason — every segment held one city, so min == max and the zone map did
+the work. Fixing the fixture was the point.)
+
+### 17.3 Dictionary rather than bitmap encoding
+
+DDIA presents **bitmap encoding** — one bitmap per distinct value, optionally
+run-length encoded — as the canonical column compression, and it is excellent:
+`WHERE x IN (a, b)` becomes a bitwise OR of two bitmaps.
+
+Dictionary encoding was chosen because it degrades gracefully as cardinality
+rises (bitmaps multiply: *n* distinct values means *n* bitmaps), it gives the same
+exact-membership test for free, and one encoding covers both text and integers.
+The bitmap's real superpower — evaluating predicates without decoding, in bitwise
+operations — needs a vectorised execution layer to exploit, which is a lab about
+query engines rather than storage.
+
+### 17.4 Sort order is a compression decision
+
+Measured, on identical values with an identical encoder:
+
+```
+clustered       4.5 MiB        47.60 bytes/row   city/status: rle, rle
+shuffled        5.3 MiB        55.60 bytes/row   city/status: dict, dict
+```
+
+Cluster the labels and the encoder picks run-length; shuffle them and it falls
+back to a dictionary at 15% more space. DDIA gives *sort order in column storage*
+a section of its own for exactly this reason, and adds the trick this lab does
+not implement: store the same data **several times in different sort orders**, and
+let the query pick the copy that suits it. That is a replication decision as much
+as a storage one.
+
+Segments here are always sorted by key, because merges and point lookups need
+that order. A production analytic store would let you choose.
+
+### 17.5 Merged row groups are bigger on purpose
+
+`merge_row_group_rows` (64k) against `row_group_rows` (8k). A merge has no
+latency pressure, and bigger groups compress better (longer runs, denser
+dictionaries) and skip better (fewer, wider zone maps). Parquet writers make the
+same trade, which is why their row groups are measured in hundreds of megabytes.
+
+### 17.6 A bug worth recording: the compaction storm
+
+The first trigger was "compact when the segment count reaches N". But a merge of
+a store with more rows than one row group *necessarily* produces several
+segments — so it fired again the instant it finished. A 5000-row store did **75
+compactions** and still held 78 segments.
+
+The fix has two halves: count flushes *since the last merge*, and write merged
+output into bigger row groups. Same store: 19 compactions, 12 segments, and 24%
+less disk. The general rule: **a trigger that measures the state a fix produces
+will fire forever.**
+
+---
+
+## 18. Durability and corruption (lab 5)
+
+### 18.1 The log is row-oriented, and that is not an inconsistency
+
+Segments are columnar; the log is rows, one record per write. A log is written
+once and read once, sequentially, in full, on recovery — and rows are exactly
+right for that. Columns pay off when a small part of the data is read many times,
+which is the segments' job. **Layout follows access, and the two have different
+access.**
+
+Recovery discipline is lab 2's, unchanged: append to the log before the buffer,
+and reset the log only after the segment it produced is fsynced. A crash between
+replays the rows and flushes them again as a newer segment with identical
+contents — wasted space, never a wrong answer.
+
+### 18.2 Corruption in a column store does not look like corruption
+
+This is the one genuinely new failure mode in the lab.
+
+A flipped bit inside a **run length** does not fail to decode. It produces a
+column of the wrong *length*, which silently shifts every value after it against
+the rows of every other column. The store keeps answering; the answers are
+someone else's data. In a row store, corrupting a row damages that row.
+
+So every column block carries a CRC-32, verified before decoding, and
+`decode_run_length` additionally refuses run lengths that do not add up to the
+block's row count. `src/encoding.rs` has a unit test that corrupts a run length
+and asserts an error rather than a shifted column.
+
+### 18.3 Gap: the key block is checksummed only on full reads
+
+The key block decides which row each key names, so corruption there misaligns
+every column against the keys. It has a checksum in the footer, verified whenever
+the block is read in full (`keys()`, which every scan and every merge uses).
+
+A **point lookup** reads only a bounded window through the sparse index, and does
+not verify it — verifying would mean reading the whole block, which is what the
+sparse index exists to avoid. The real fix is per-window checksums (Parquet
+checksums per page for exactly this reason). This is a known gap, not a
+conclusion.
+
+### 18.4 Full-rewrite merges
+
+`compact` merges every segment into fresh ones. Sound for lab 2's reason —
+nothing is left underneath for a dropped tombstone to resurrect — but it is
+O(rows) each time, so total merge work is quadratic in the number of merges. A
+real system tiers or levels its merges, which is exactly what lab 3 is about, and
+lab 5 does not repeat it.
+
+**And a columnar merge cannot stream the way lab 3's could.** Lab 3 held one
+*record* per input because a record was self-contained. To read row 40 of a
+column block you decode the block, so this holds one decoded row group per input.
+That is a property of the layout, not of the implementation.
+
+---
+
+## 19. Concurrency, ownership, and memory (lab 5)
+
+### 19.1 Back to the lab 1–3 model
+
+Every read is a positional read (`pread`) into a fresh buffer. Nothing shared is
+mutated, `get`/`scan`/`aggregate` all take `&self`, and readers genuinely run in
+parallel behind the server's `RwLock` — the opposite of lab 4.
+
+This matters more here than anywhere else in the series: **an analytic query is
+long.** A scan that held an exclusive lock would stop the world for its duration.
+A B-tree's lookups are microseconds and serialising them is survivable; a
+ten-second scan is not.
+
+### 19.2 Atomics again, for the same reason as lab 3
+
+No lock on the read path means a counter needs its own interior mutability, so
+the metrics are `AtomicU64` with `Relaxed` ordering. Lab 4 could use plain
+integers because its reads already held the pool's mutex
+([§11.6](#116-counters-live-inside-the-pool-and-need-no-atomics)). Three engines,
+three different right answers to the same question, each following from where the
+read path's synchronisation already was.
+
+### 19.3 Ownership: the plan is a borrow-free description of work
+
+`plan()` returns `BTreeMap<Vec<u8>, Source>` where `Source` is an *index* — a
+segment number and a row number — not a reference. Everything downstream
+(`scan`, `aggregate`, `group_by`, `materialise`) works from those indices and
+takes fresh borrows of the segment it is about to read.
+
+Same shape as lab 3's compaction indices
+([§5.3](#53-indices-are-a-borrow-the-compiler-cannot-check)), and the same
+caveat: nothing enforces that the plan still describes the store. It is valid
+because every consumer is a `&self` method that cannot mutate anything between
+building the plan and using it — a fact about the signatures, not about the
+indices.
+
+### 19.4 `QueryResult` owns its values
+
+A scan returns owned `Value`s, not slices into decoded columns. It has to: the
+decoded columns are locals of the scan, and the result outlives them. This is the
+same "a lock guard cannot be outlived" pressure as lab 3's
+[§5.5](#55-the-scan-api-is-a-callback-because-a-lock-guard-cannot-be-outlived),
+one level up — and it is why `limit` is applied inside the engine rather than by
+the caller.
+
+### 19.5 Memory segmentation
+
+| segment | bounded by | notes |
+| --- | --- | --- |
+| **write buffer** | `row_group_rows` | rows, in row form, waiting to become columns |
+| **write-ahead log** | nothing in RAM | bounded on disk by the buffer |
+| **segment metadata** | per segment: sparse key index (1/32 of keys), deleted bitmap (rows/8 bits), resident dictionaries (≤256 values) | the always-resident cost |
+| **plan** | live keys | one entry per key: `BTreeMap<key, Source>` |
+| **column decode** | one column block | `row_group_rows` values, freed after use |
+| **scan result** | matched rows × projected columns | the caller's, and `limit` bounds it |
+| **group-by** | distinct groups | standard hash-aggregation bound |
+| **merge** | one decoded row group **per input segment** | [§18.4](#184-full-rewrite-merges) |
+
+**What grows with the data:** the plan and the segment metadata. The plan is the
+larger of the two and it is per-query, which is the honest weak point — a scan of
+a billion-row store builds a billion-entry map before it reads a column. A
+production engine avoids this by never shadowing (append-only fact tables) or by
+resolving versions per row group rather than globally.
+
+**What does not:** everything on the read path proper. Decoding is one column
+block at a time, and the projection decides how many of those there are.
+
+---
+
+## 20. The five engines, side by side
+
+| | 1 hashlog | 2 sstable | 3 lsm | 4 btree | 5 column |
+| --- | --- | --- | --- | --- | --- |
+| on disk | append-only log | sorted segments | levelled tables | fixed pages | columnar row groups |
+| in RAM | **every key** | sparse index | sparse index + filters | buffer pool | segment metadata |
+| point read | 1 hash + 1 seek | scan every segment | levels + Bloom | 1 traversal | decode a column block |
+| ordered scan | sort it yourself | merge segments | k-way merge | walk the leaf chain | key block, in order |
+| write | append | append + WAL | append + WAL | rewrite a page + page-image WAL | buffer, then bulk transpose |
+| write amplification | ~1x | ~2x | ~2x per level | **~493x** | ~2x, then merges |
+| space reclaimed by | compaction | compaction | levelled compaction | `rebuild` | merges |
+| durability gap closed | — | WAL | + checksums, manifest | + torn pages | + per-block checksums |
+| concurrent reads | yes | yes | yes | **no** (buffer pool) | yes |
+| counters need | atomics | atomics | atomics | plain (pool lock) | atomics |
+| the thing it is worst at | RAM per key | absent-key reads | write amplification | writes, and read concurrency | point lookups |
+
+The row that matters most is the last one. Every engine here is excellent at
+something and embarrassing at something else, and in each case the embarrassment
+is not a bug — it is the same decision that produced the excellence, seen from the
+other side.

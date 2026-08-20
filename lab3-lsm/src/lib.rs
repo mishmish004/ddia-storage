@@ -649,7 +649,7 @@ impl Lsm {
 
         let mut next_id = self.next_id;
         let mut records_out = 0u64;
-        let mut records_in = 0u64;
+        let records_in;
 
         // This block borrows `self` immutably (the tables it reads, the
         // directory it writes into) and must end before the results can be
